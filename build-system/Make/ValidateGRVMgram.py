@@ -66,6 +66,12 @@ ALLOWED_LEGACY_STORAGE_PATHS = {
     ),
     "ayugram_messages.db": "submodules/TelegramUI/Sources/AppDelegate.swift",
 }
+# Upstream uses a standalone U+FFFD for an unresolved Instant Page emoji with no alt text.
+INSTANT_PAGE_PLACEHOLDER_PATHS = {
+    "submodules/TelegramStringFormatting/Sources/InstantPagePreviewBuilder.swift",
+    "submodules/TelegramStringFormatting/Sources/InstantPagePreviewText.swift",
+    "submodules/TelegramStringFormatting/Tests/InstantPagePreviewTests.swift",
+}
 ALLOWED_SETTINGS_UI_LITERALS = {
     "",
     "\\n",
@@ -211,12 +217,13 @@ SWIFT_REGEX_PREFIX_KEYWORDS = {
 }
 
 
-def read_utf8(path: Path) -> str:
+def read_utf8(path: Path, *, allow_placeholder_literal: bool = False) -> str:
     try:
         value = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise ValidationError(f"{path}: unable to read strict UTF-8: {error}") from error
-    if "\ufffd" in value:
+    checked = value.replace('"\ufffd"', "") if allow_placeholder_literal else value
+    if "\ufffd" in checked:
         raise ValidationError(f"{path}: contains U+FFFD replacement character")
     return value
 
@@ -1093,6 +1100,29 @@ def validate_plist_public_values(root: Path, path: Path, value: str) -> list[str
     return violations
 
 
+def read_branding_source(root: Path, path: Path) -> str:
+    if path.suffix == ".plist":
+        try:
+            data = path.read_bytes()
+        except OSError as error:
+            raise ValidationError(f"{path}: unable to read plist: {error}") from error
+        if data.startswith(b"bplist00"):
+            # Reuse the XML branding checks for all nested values without touching the file.
+            try:
+                plist = plistlib.loads(data)
+                xml = plistlib.dumps(plist, fmt=plistlib.FMT_XML, sort_keys=False)
+            except (KeyError, plistlib.InvalidFileException, RecursionError, TypeError, ValueError) as error:
+                raise ValidationError(f"{path}: invalid binary plist: {error}") from error
+            value = xml.decode("utf-8")
+            if "\ufffd" in value:
+                raise ValidationError(f"{path}: contains U+FFFD replacement character")
+            return value
+    return read_utf8(
+        path,
+        allow_placeholder_literal=path.relative_to(root).as_posix() in INSTANT_PAGE_PLACEHOLDER_PATHS,
+    )
+
+
 def validate_settings_ui_literals(root: Path) -> None:
     directory = root / "submodules/AyuGramSettingsUI/Sources"
     if not directory.is_dir():
@@ -1104,11 +1134,19 @@ def validate_settings_ui_literals(root: Path) -> None:
         available_message_starts = _swift_available_message_literal_starts(
             value, tokens
         )
-        for kind, start, _end, line_number, literal, hashes in tokens:
+        for kind, start, end, line_number, literal, hashes in tokens:
             if kind != "literal" or start in available_message_starts:
                 continue
             raw_literal = normalize_swift_literal(literal or "", hashes or 0)
             if raw_literal in ALLOWED_SETTINGS_UI_LITERALS:
+                continue
+            # The old stored mark selects the localized placeholder. Never exempt visible copy.
+            if (
+                raw_literal == "edited"
+                and path == directory / "AyuGramChatsController.swift"
+                and re.search(r"\bvalue\s*==\s*\Z", value[:start])
+                and re.match(r"\s*\)\s*\?", value[end:])
+            ):
                 continue
             if LETTER_RE.search(raw_literal):
                 violations.append(f"{path}:{line_number}: {raw_literal}")
@@ -1138,7 +1176,7 @@ def swift_source_may_contain_ayugram(value: str) -> bool:
 def validate_public_branding(root: Path) -> None:
     violations: list[str] = []
     for path in iter_runtime_files(root):
-        value = read_utf8(path)
+        value = read_branding_source(root, path)
         folded = value.casefold()
         if path.suffix == ".plist":
             violations.extend(validate_plist_public_values(root, path, value))

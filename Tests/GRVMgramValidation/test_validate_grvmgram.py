@@ -976,6 +976,83 @@ class BrandingTests(unittest.TestCase):
             with self.assertRaisesRegex(VALIDATOR.ValidationError, "plist public/loggable"):
                 VALIDATOR.validate_public_branding(root)
 
+    def test_branding_accepts_binary_plist_resources(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "submodules/TelegramUI/Resources/Fonts/font.plist"
+            path.parent.mkdir(parents=True)
+            data = plistlib.dumps(
+                {"Font": "Math", "Metrics": [1, 2], "Data": b"\xff"},
+                fmt=plistlib.FMT_BINARY,
+            )
+            path.write_bytes(data)
+            VALIDATOR.validate_public_branding(root)
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_branding_checks_nested_binary_plist_strings(self) -> None:
+        for text, error in (
+            ("AyuGram Settings", "plist public/loggable"),
+            ("https://dpaste.com", "forbidden public token"),
+            ("Damaged\ufffdText", "U\\+FFFD"),
+        ):
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / "Telegram/Telegram-iOS/Info.plist"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(plistlib.dumps(
+                    {"Items": [{"Title": text}]}, fmt=plistlib.FMT_BINARY
+                ))
+                with self.assertRaisesRegex(VALIDATOR.ValidationError, error):
+                    VALIDATOR.validate_public_branding(root)
+
+    def test_branding_rejects_malformed_binary_plist(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "submodules/Example/Bad.plist"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"bplist00truncated")
+            with self.assertRaisesRegex(VALIDATOR.ValidationError, "Bad.plist: invalid binary plist"):
+                VALIDATOR.validate_public_branding(root)
+
+    def test_branding_allows_only_intentional_instant_page_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "submodules/TelegramStringFormatting/Sources/InstantPagePreviewText.swift"
+            write(path, 'let fallback = alt ?? "\ufffd"\n')
+            VALIDATOR.validate_public_branding(root)
+            write(path, 'let fallback = alt ?? "\ufffd"\nlet broken = "T\ufffdtle"\n')
+            with self.assertRaisesRegex(VALIDATOR.ValidationError, r"U\+FFFD"):
+                VALIDATOR.validate_public_branding(root)
+            write(path, 'let fallback = alt ?? "\ufffd"\nlet title = "AyuGram"\n')
+            with self.assertRaisesRegex(VALIDATOR.ValidationError, "public/loggable"):
+                VALIDATOR.validate_public_branding(root)
+
+    def test_branding_rejects_replacement_character_in_other_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root / "submodules/Other/InstantPagePreviewText.swift", 'let title = "\ufffd"\n')
+            with self.assertRaisesRegex(VALIDATOR.ValidationError, r"U\+FFFD"):
+                VALIDATOR.validate_public_branding(root)
+
+    def test_settings_ui_legacy_edited_mark_comparison_is_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "submodules/AyuGramSettingsUI/Sources/AyuGramChatsController.swift"
+            write(path, 'let text = (value.isEmpty || value == "edited") ? "" : value\n')
+            VALIDATOR.validate_settings_ui_literals(root)
+
+    def test_settings_ui_rejects_visible_edited_mark(self) -> None:
+        for name, source in (
+            ("AyuGramChatsController.swift", 'let title = "edited"'),
+            ("AyuGramChatsController.swift", 'let text = (value == "edited") ? "edited" : value'),
+            ("Other.swift", 'let text = (value.isEmpty || value == "edited") ? "" : value'),
+        ):
+            with self.subTest(name=name, source=source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                write(root / "submodules/AyuGramSettingsUI/Sources" / name, source)
+                with self.assertRaisesRegex(VALIDATOR.ValidationError, ": edited"):
+                    VALIDATOR.validate_settings_ui_literals(root)
+
     def test_settings_ui_hard_coded_copy_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
